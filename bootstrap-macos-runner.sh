@@ -4,16 +4,16 @@ set -euo pipefail
 # ==================================================
 # REQUIRED VERSIONS (FAIL IF NOT EXACT)
 # ==================================================
-REQUIRED_XCODE_VERSION="26.6"
+REQUIRED_XCODE_VERSION="27.2"
 REQUIRED_NODE_VERSION="24.16.0"
 REQUIRED_RUBY_VERSION="3.1.2"
 REQUIRED_COCOAPODS_VERSION="1.16.2"
 NVM_VERSION="v0.40.4"
 
-# Xcode 26.4 raised the floor from macOS 15.6 to macOS 26.2. An older runner can
-# install Xcode 26.6 but the app will refuse to launch, so fail before the
+# Xcode 27 raised the floor from macOS 26.2 to macOS 26.6. An older runner can
+# install Xcode 27.2 but the app will refuse to launch, so fail before the
 # multi-gigabyte download rather than halfway through provisioning.
-REQUIRED_MACOS_VERSION="26.2"
+REQUIRED_MACOS_VERSION="26.6"
 
 # Simulator runtime pinning.
 #
@@ -33,6 +33,15 @@ IOS_RUNTIME_DMG_PATH="${IOS_RUNTIME_DMG_PATH:-}"
 # installed on a runner outside this script is left alone.
 LEGACY_XCODE_VERSIONS=("16.4" "26.0")
 LEGACY_NODE_VERSIONS=("22.12.0")
+
+# Previous Xcode kept installed during a switch-over, together with the iOS
+# simulator runtime that matches its SDK. Workflows on branches that have not
+# picked up the new Xcode still set DEVELOPER_DIR to this one, and without that
+# runtime its device archives fail with "iOS <ver> is not installed". Never
+# installed or selected by this script: it is only spared from the runtime
+# cleanup. Once every branch builds with REQUIRED_XCODE_VERSION, move the
+# version to LEGACY_XCODE_VERSIONS and empty this list.
+RETAINED_XCODE_VERSIONS=("26.6")
 
 # ==================================================
 # Helpers
@@ -281,8 +290,8 @@ if command_exists xcodebuild; then
 fi
 
 # Ensure the xcodes binary. Hoisted out of the install branch on purpose: even on
-# a re-run where 26.6 is already selected we still need xcodes for the legacy
-# cleanup below, and uninstalling requires no Apple ID.
+# a re-run where the required Xcode is already selected we still need xcodes for
+# the legacy cleanup below, and uninstalling requires no Apple ID.
 # (Use the pre-built binary — the brew formula requires Xcode to compile from
 # source, which defeats the purpose.)
 if ! command_exists xcodes; then
@@ -445,8 +454,9 @@ get_runtime_entry() {
 # `simctl runtime list`. Matching those on version would fail to recognise the
 # required image and delete it.
 get_runtime_build() {
+  local version="${1:-${IOS_SDK_VERSION}}"
   xcrun simctl list runtimes 2>/dev/null \
-    | grep -E "^iOS ${IOS_SDK_VERSION//./\\.} " \
+    | grep -E "^iOS ${version//./\\.} " \
     | grep -v -i 'unavailable' \
     | sed -E 's/^iOS [0-9.]+ \([0-9.]+ - ([0-9A-Za-z]+)\).*$/\1/' \
     | head -n1 || true
@@ -525,7 +535,27 @@ log "Runtime OK: iOS ${RUNTIME_VERSION} (${runtime_identifier}) — matches the 
 if [[ -z "${RUNTIME_BUILD}" ]]; then
   log "Warning: could not read the build of the iOS ${RUNTIME_VERSION} runtime, so superseded images cannot be told apart from the one this runner needs — skipping runtime cleanup rather than risk deleting the wrong image. Inspect and reclaim manually:\n  xcrun simctl runtime list"
 else
-  log "Removing superseded iOS simulator runtimes (keeping iOS ${RUNTIME_VERSION} build ${RUNTIME_BUILD})..."
+  # Builds to keep: the required runtime, plus the runtime matching the SDK of
+  # each retained Xcode that is still installed (see RETAINED_XCODE_VERSIONS).
+  keep_runtime_args=(-e " ${RUNTIME_BUILD} ")
+  # ${arr[@]+...}: an empty array trips `set -u` in macOS's bash 3.2.
+  for _retained_xcode in ${RETAINED_XCODE_VERSIONS[@]+"${RETAINED_XCODE_VERSIONS[@]}"}; do
+    _retained_app="$(xcode_path_for_version "${_retained_xcode}")" || continue
+    _retained_sdk="$(DEVELOPER_DIR="${_retained_app}/Contents/Developer" xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || true)"
+    _retained_build=""
+    if [[ -n "${_retained_sdk}" ]]; then
+      _retained_build="$(get_runtime_build "${_retained_sdk}")"
+    fi
+    if [[ -n "${_retained_build}" ]]; then
+      log "Keeping iOS ${_retained_sdk} runtime (build ${_retained_build}) for retained Xcode ${_retained_xcode}"
+      keep_runtime_args+=(-e " ${_retained_build} ")
+    else
+      log "Warning: retained Xcode ${_retained_xcode} is installed but its iOS ${_retained_sdk:-?} runtime is not, so its device archives will fail. Install it with:\n  sudo DEVELOPER_DIR='${_retained_app}/Contents/Developer' xcodebuild -downloadPlatform iOS"
+    fi
+  done
+  unset _retained_xcode _retained_app _retained_sdk _retained_build
+
+  log "Removing superseded iOS simulator runtimes (keeping iOS ${RUNTIME_VERSION} build ${RUNTIME_BUILD} and any retained runtime)..."
 
   # Scoped to the "-- iOS --" section so watchOS/tvOS/visionOS images — which this
   # script does not manage — are left alone, and to rows starting "iOS " so the
@@ -537,7 +567,7 @@ else
         in_ios && /^iOS / { print }
       ' \
     | sed -E 's/^iOS ([0-9.]+) \(([0-9A-Za-z]+)\) - ([0-9A-Fa-f-]{36}).*$/\1 \2 \3/' \
-    | grep -v " ${RUNTIME_BUILD} " || true)"
+    | grep -v -F "${keep_runtime_args[@]}" || true)"
 
   if [[ -z "${superseded_runtimes}" ]]; then
     log "No superseded iOS runtime images on disk"
@@ -970,6 +1000,7 @@ Locked versions:
 - Runtime         : iOS ${RUNTIME_VERSION} (${runtime_identifier})
 
 Removed if present: Xcode ${LEGACY_XCODE_VERSIONS[*]}, Node ${LEGACY_NODE_VERSIONS[*]}
+Kept if present   : Xcode ${RETAINED_XCODE_VERSIONS[*]:-none} (with its iOS runtime)
 
 To use the installed tools in your current shell, run:
   source ~/.zshrc
